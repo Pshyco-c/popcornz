@@ -60,6 +60,17 @@ TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 if not TMDB_API_KEY:
     raise RuntimeError("TMDB_API_KEY is not configured. Set it in .env or environment variables.")
 
+# === [VPN/PROXY CHANGE 1] Read outbound SOCKS5/HTTP proxy URL from Render Env ===
+OUTBOUND_PROXY = (
+    os.environ.get("OUTBOUND_PROXY", "").strip()
+    or os.environ.get("ALL_PROXY", "").strip()
+    or os.environ.get("HTTPS_PROXY", "").strip()
+)
+OUTBOUND_PROXIES = (
+    {"http": OUTBOUND_PROXY, "https": OUTBOUND_PROXY} if OUTBOUND_PROXY else None
+)
+# === [END VPN/PROXY CHANGE 1] ===
+
 FALLBACK_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -195,6 +206,10 @@ def _get_session():
     sess = getattr(_THREAD_LOCAL, "session", None)
     if sess is None:
         sess = http_client.Session()
+        # === [VPN/PROXY CHANGE 2] Explicitly attach wireproxy to every Session ===
+        if OUTBOUND_PROXIES:
+            sess.proxies.update(OUTBOUND_PROXIES)
+        # === [END VPN/PROXY CHANGE 2] ===
         _THREAD_LOCAL.session = sess
     return sess
 
@@ -216,6 +231,11 @@ def http_request(
 ):
     if USING_CURL_CFFI:
         kwargs.setdefault("impersonate", "chrome")
+
+    # === [VPN/PROXY CHANGE 3] Ensure proxies dict is passed on every curl_cffi/requests call ===
+    if OUTBOUND_PROXIES and "proxies" not in kwargs:
+        kwargs["proxies"] = OUTBOUND_PROXIES
+    # === [END VPN/PROXY CHANGE 3] ===
 
     sess = _get_session()
     last_err = None
@@ -641,10 +661,21 @@ def frontend_assets(filename):
 
 @app.route("/api/health")
 def api_health():
-    return jsonify(
-        ok=True,
-        servers=[{"id": c, "label": c.capitalize()} for c in DEFAULT_CITIES],
-    )
+    # === [VPN/PROXY CHANGE 4] Visit /api/health?check_ip=1 to verify Proton VPN IP ===
+    info = {
+        "ok": True,
+        "proxyConfigured": bool(OUTBOUND_PROXY),
+        "usingCurlCffi": USING_CURL_CFFI,
+        "servers": [{"id": c, "label": c.capitalize()} for c in DEFAULT_CITIES],
+    }
+    if request.args.get("check_ip") == "1":
+        try:
+            r = http_request("GET", "https://api.ipify.org?format=json", retries=0, timeout=8)
+            info["outboundIp"] = r.json().get("ip")
+        except Exception as exc:
+            info["outboundIpError"] = repr(exc)
+    return jsonify(info)
+    # === [END VPN/PROXY CHANGE 4] ===
 
 
 @app.route("/api/tmdb/home")
@@ -934,10 +965,17 @@ def api_extract():
             timeout=12,
             headers=api_headers,
         )
-    except Exception:
+    except Exception as exc:
+        # === [VPN/PROXY CHANGE 5] Log exact proxy/network error in Render Logs ===
+        print(f"[EXTRACT] /seed network error (proxy={bool(OUTBOUND_PROXY)}): {repr(exc)}", flush=True)
         return jsonify(ok=False, error="Stream provider temporarily unreachable"), 502
 
     if r_seed.status_code != 200:
+        print(
+            f"[EXTRACT] /seed HTTP {r_seed.status_code} (proxy={bool(OUTBOUND_PROXY)}): {(r_seed.text or '')[:180]}",
+            flush=True,
+        )
+        # === [END VPN/PROXY CHANGE 5] ===
         return jsonify(ok=False, error="Stream provider unavailable right now"), 502
 
     try:
@@ -971,6 +1009,7 @@ def api_extract():
                 headers=city_headers,
             )
             if r_src.status_code != 200 or not (r_src.text or "").strip():
+                print(f"[EXTRACT] /{city}/sources HTTP {r_src.status_code}", flush=True)
                 return None
 
             r_dec = http_request(
@@ -1022,7 +1061,8 @@ def api_extract():
                 return {"city": city, "sources": playable}
 
             return None
-        except Exception:
+        except Exception as exc:
+            print(f"[EXTRACT] /{city} error: {repr(exc)}", flush=True)
             return None
 
     pool = ThreadPoolExecutor(max_workers=min(6, len(cities)))
