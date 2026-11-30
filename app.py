@@ -60,7 +60,7 @@ TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 if not TMDB_API_KEY:
     raise RuntimeError("TMDB_API_KEY is not configured. Set it in .env or environment variables.")
 
-# === [VPN/PROXY CHANGE 1] Read outbound SOCKS5/HTTP proxy URL from Render Env ===
+# === [SPEED FIX 1] Separate Direct vs Tailscale Residential Proxy ===
 OUTBOUND_PROXY = (
     os.environ.get("OUTBOUND_PROXY", "").strip()
     or os.environ.get("ALL_PROXY", "").strip()
@@ -69,7 +69,7 @@ OUTBOUND_PROXY = (
 OUTBOUND_PROXIES = (
     {"http": OUTBOUND_PROXY, "https": OUTBOUND_PROXY} if OUTBOUND_PROXY else None
 )
-# === [END VPN/PROXY CHANGE 1] ===
+# === [END SPEED FIX 1] ===
 
 FALLBACK_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -202,16 +202,20 @@ def check_rate_limit(scope: str, limit: int, window_sec: int):
     return None
 
 
-def _get_session():
-    sess = getattr(_THREAD_LOCAL, "session", None)
+# === [SPEED FIX 2] Maintain separate direct & proxy sessions so non-blocked APIs don't bounce via Sri Lanka ===
+def _get_session(use_proxy: bool = False):
+    attr = "proxy_session" if (use_proxy and OUTBOUND_PROXIES) else "direct_session"
+    sess = getattr(_THREAD_LOCAL, attr, None)
     if sess is None:
         sess = http_client.Session()
-        # === [VPN/PROXY CHANGE 2] Explicitly attach wireproxy to every Session ===
-        if OUTBOUND_PROXIES:
+        if use_proxy and OUTBOUND_PROXIES:
             sess.proxies.update(OUTBOUND_PROXIES)
-        # === [END VPN/PROXY CHANGE 2] ===
-        _THREAD_LOCAL.session = sess
+        else:
+            # Override process env HTTP_PROXY/HTTPS_PROXY for direct Render datacenter speed
+            sess.proxies.update({"http": "", "https": ""})
+        setattr(_THREAD_LOCAL, attr, sess)
     return sess
+# === [END SPEED FIX 2] ===
 
 
 def build_headers(extra: dict | None = None) -> dict:
@@ -227,17 +231,21 @@ def http_request(
     retries: int = 1,
     timeout: int = 12,
     validate_public: bool = False,
+    use_proxy: bool = False,
     **kwargs,
 ):
     if USING_CURL_CFFI:
         kwargs.setdefault("impersonate", "chrome")
 
-    # === [VPN/PROXY CHANGE 3] Ensure proxies dict is passed on every curl_cffi/requests call ===
-    if OUTBOUND_PROXIES and "proxies" not in kwargs:
-        kwargs["proxies"] = OUTBOUND_PROXIES
-    # === [END VPN/PROXY CHANGE 3] ===
+    # === [SPEED FIX 3] Apply proxy ONLY when use_proxy=True ===
+    if use_proxy and OUTBOUND_PROXIES:
+        kwargs.setdefault("proxies", OUTBOUND_PROXIES)
+    else:
+        kwargs.setdefault("proxies", {"http": "", "https": ""})
 
-    sess = _get_session()
+    sess = _get_session(use_proxy=use_proxy)
+    # === [END SPEED FIX 3] ===
+
     last_err = None
     for attempt in range(retries + 1):
         try:
@@ -265,7 +273,7 @@ def http_request(
             if isinstance(exc, ValueError):
                 raise
             if attempt < retries:
-                time.sleep(0.5)
+                time.sleep(0.3)
     raise last_err
 
 
@@ -370,7 +378,8 @@ def tmdb_get(endpoint: str, params: dict | None = None, ttl: int = 900) -> dict:
     query["api_key"] = TMDB_API_KEY
     qs = "&".join(f"{quote(str(k))}={quote(str(v))}" for k, v in query.items() if v is not None and v != "")
     url = f"https://api.themoviedb.org/3{endpoint}?{qs}"
-    resp = http_request("GET", url, retries=1, timeout=10, headers=build_headers())
+    # TMDB goes DIRECT (use_proxy=False) for fast response
+    resp = http_request("GET", url, retries=1, timeout=8, headers=build_headers(), use_proxy=False)
     if resp.status_code != 200:
         raise RuntimeError(f"TMDB lookup failed (HTTP {resp.status_code})")
 
@@ -440,83 +449,96 @@ def first_child_playlist(master_text: str, base_url: str) -> str | None:
     return None
 
 
-def verify_child_playlist(child_url: str, hdr: dict) -> bool:
-    for test_hdr in (hdr, {}):
-        try:
-            r = http_request(
-                "GET",
-                child_url,
-                retries=0,
-                timeout=7,
-                validate_public=True,
-                headers=build_headers(test_hdr),
-                stream=True,
-            )
-            status = r.status_code
-            preview = read_preview(r, max_bytes=4096) if status == 200 else (r.close() or b"")
-            if status == 200 and preview.lstrip().startswith(b"#EXTM3U"):
-                return True
-        except Exception:
-            continue
+def verify_child_playlist(child_url: str, hdr: dict, use_proxy: bool = False) -> bool:
+    try:
+        r = http_request(
+            "GET",
+            child_url,
+            retries=0,
+            timeout=5,
+            validate_public=True,
+            use_proxy=use_proxy,
+            headers=build_headers(hdr),
+            stream=True,
+        )
+        status = r.status_code
+        preview = read_preview(r, max_bytes=4096) if status == 200 else (r.close() or b"")
+        if status == 200 and preview.lstrip().startswith(b"#EXTM3U"):
+            return True
+    except Exception:
+        pass
     return False
 
 
+# === [SPEED FIX 4] Probe streams DIRECT first (fast CDN), fallback to Tailscale proxy only if 403 ===
 def probe_stream_headers(stream_url: str, preferred_origin: str, preferred_referer: str):
     candidates = []
     if preferred_referer:
         candidates.append({"Origin": preferred_origin, "Referer": preferred_referer})
-    candidates.extend([
-        {"Origin": "https://www.vidy.st", "Referer": "https://www.vidy.st/"},
-        {"Origin": "https://www.movy.bz", "Referer": "https://www.movy.bz/"},
-        {},
-    ])
+    candidates.append({})
 
-    seen = set()
-    for hdr in candidates:
-        sig = (hdr.get("Origin", ""), hdr.get("Referer", ""))
-        if sig in seen:
-            continue
-        seen.add(sig)
+    # Try direct Render connection first (avoids routing heavy video through home PC);
+    # only fall back to Tailscale proxy if the CDN returns 403.
+    proxy_modes = [False, True] if OUTBOUND_PROXIES else [False]
 
-        try:
-            r = http_request(
-                "GET",
-                stream_url,
-                retries=0,
-                timeout=8,
-                validate_public=True,
-                headers=build_headers(hdr),
-                stream=True,
-            )
-            status = r.status_code
-            ct = (r.headers.get("Content-Type") or "").lower()
-            final_url = str(getattr(r, "url", "") or stream_url)
+    for use_proxy in proxy_modes:
+        saw_403 = False
+        seen = set()
+        for hdr in candidates:
+            sig = (hdr.get("Origin", ""), hdr.get("Referer", ""))
+            if sig in seen:
+                continue
+            seen.add(sig)
 
-            if status not in (200, 206):
-                r.close()
+            try:
+                r = http_request(
+                    "GET",
+                    stream_url,
+                    retries=0,
+                    timeout=5,
+                    validate_public=True,
+                    use_proxy=use_proxy,
+                    headers=build_headers(hdr),
+                    stream=True,
+                )
+                status = r.status_code
+                ct = (r.headers.get("Content-Type") or "").lower()
+                final_url = str(getattr(r, "url", "") or stream_url)
+
+                if status == 403:
+                    saw_403 = True
+                    r.close()
+                    continue
+
+                if status not in (200, 206):
+                    r.close()
+                    continue
+
+                if "video/mp4" in ct or urlparse(final_url).path.lower().endswith(".mp4"):
+                    r.close()
+                    return True, hdr, "mp4", None, use_proxy
+
+                preview = read_preview(r, max_bytes=262144)
+                text = preview.decode("utf-8", errors="replace")
+                if not text.lstrip().startswith("#EXTM3U"):
+                    continue
+
+                child_url = first_child_playlist(text, final_url)
+                if child_url and not verify_child_playlist(child_url, hdr, use_proxy=use_proxy):
+                    continue
+
+                return True, hdr, "hls", {"text": text, "base_url": final_url}, use_proxy
+            except Exception:
                 continue
 
-            if "video/mp4" in ct or urlparse(final_url).path.lower().endswith(".mp4"):
-                r.close()
-                return True, hdr, "mp4", None
+        if not saw_403:
+            break
 
-            preview = read_preview(r, max_bytes=262144)
-            text = preview.decode("utf-8", errors="replace")
-            if not text.lstrip().startswith("#EXTM3U"):
-                continue
-
-            child_url = first_child_playlist(text, final_url)
-            if child_url and not verify_child_playlist(child_url, hdr):
-                continue
-
-            return True, hdr, "hls", {"text": text, "base_url": final_url}
-        except Exception:
-            continue
-
-    return False, {"Origin": preferred_origin, "Referer": preferred_referer}, "hls", None
+    return False, {"Origin": preferred_origin, "Referer": preferred_referer}, "hls", None, False
+# === [END SPEED FIX 4] ===
 
 
-def parse_master_m3u8(text: str, master_url: str, headers: dict, exp: int) -> list[dict]:
+def parse_master_m3u8(text: str, master_url: str, headers: dict, exp: int, use_proxy: bool = False) -> list[dict]:
     """Extract sorted quality variants from a master M3U8 playlist as encrypted /api/media tokens."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     qualities = []
@@ -548,7 +570,7 @@ def parse_master_m3u8(text: str, master_url: str, headers: dict, exp: int) -> li
             if urlparse(full_url).scheme in ("http", "https") and full_url not in seen:
                 seen.add(full_url)
                 label = f"{height}p" if height else (f"{round(bandwidth / 1000)} kbps" if bandwidth else "Stream")
-                tok = encrypt_token({"u": full_url, "h": headers, "e": exp})
+                tok = encrypt_token({"u": full_url, "h": headers, "p": use_proxy, "e": exp})
                 qualities.append({
                     "label": label,
                     "width": width,
@@ -563,7 +585,7 @@ def parse_master_m3u8(text: str, master_url: str, headers: dict, exp: int) -> li
 
 
 # ---------- HLS Playlist Rewriter ----------
-def rewrite_m3u8(text: str, base_url: str, headers: dict, exp: int) -> str:
+def rewrite_m3u8(text: str, base_url: str, headers: dict, exp: int, use_proxy: bool = False) -> str:
     out = []
     uri_re = re.compile(r'URI="([^"]+)"', re.IGNORECASE)
 
@@ -571,7 +593,7 @@ def rewrite_m3u8(text: str, base_url: str, headers: dict, exp: int) -> str:
         abs_url = urljoin(base_url, match.group(1))
         if urlparse(abs_url).scheme not in ("http", "https"):
             return match.group(0)
-        tok = encrypt_token({"u": abs_url, "h": headers, "e": exp})
+        tok = encrypt_token({"u": abs_url, "h": headers, "p": use_proxy, "e": exp})
         return f'URI="/api/media?t={tok}"'
 
     for line in text.splitlines():
@@ -585,7 +607,7 @@ def rewrite_m3u8(text: str, base_url: str, headers: dict, exp: int) -> str:
         abs_url = urljoin(base_url, s)
         if urlparse(abs_url).scheme not in ("http", "https"):
             continue
-        tok = encrypt_token({"u": abs_url, "h": headers, "e": exp})
+        tok = encrypt_token({"u": abs_url, "h": headers, "p": use_proxy, "e": exp})
         out.append(f"/api/media?t={tok}")
 
     return "\n".join(out) + "\n"
@@ -661,7 +683,6 @@ def frontend_assets(filename):
 
 @app.route("/api/health")
 def api_health():
-    # === [VPN/PROXY CHANGE 4] Visit /api/health?check_ip=1 to verify Proton VPN IP ===
     info = {
         "ok": True,
         "proxyConfigured": bool(OUTBOUND_PROXY),
@@ -670,12 +691,11 @@ def api_health():
     }
     if request.args.get("check_ip") == "1":
         try:
-            r = http_request("GET", "https://api.ipify.org?format=json", retries=0, timeout=8)
+            r = http_request("GET", "https://api.ipify.org?format=json", retries=0, timeout=8, use_proxy=True)
             info["outboundIp"] = r.json().get("ip")
         except Exception as exc:
             info["outboundIpError"] = repr(exc)
     return jsonify(info)
-    # === [END VPN/PROXY CHANGE 4] ===
 
 
 @app.route("/api/tmdb/home")
@@ -945,7 +965,7 @@ def api_extract():
     season = parsed["season"]
     episode = parsed["episode"]
 
-    # 2. Fetch TMDB Metadata
+    # 2. Fetch TMDB Metadata (Direct - fast)
     try:
         meta = fetch_tmdb_meta(media_type, tmdb_id)
         title = meta["title"]
@@ -955,27 +975,23 @@ def api_extract():
     except Exception:
         return jsonify(ok=False, error="Unable to resolve title metadata"), 502
 
-    # 3. Fetch Seed
+    # 3. Fetch Seed (Residential Proxy - use_proxy=True)
     api_headers = build_headers({"Origin": DEFAULT_ORIGIN, "Referer": DEFAULT_REFERER})
     try:
         r_seed = http_request(
             "GET",
             f"https://api.wecollege.net/seed?mediaId={tmdb_id}",
             retries=1,
-            timeout=12,
+            timeout=10,
+            use_proxy=True,
             headers=api_headers,
         )
     except Exception as exc:
-        # === [VPN/PROXY CHANGE 5] Log exact proxy/network error in Render Logs ===
-        print(f"[EXTRACT] /seed network error (proxy={bool(OUTBOUND_PROXY)}): {repr(exc)}", flush=True)
+        print(f"[EXTRACT] /seed network error: {repr(exc)}", flush=True)
         return jsonify(ok=False, error="Stream provider temporarily unreachable"), 502
 
     if r_seed.status_code != 200:
-        print(
-            f"[EXTRACT] /seed HTTP {r_seed.status_code} (proxy={bool(OUTBOUND_PROXY)}): {(r_seed.text or '')[:180]}",
-            flush=True,
-        )
-        # === [END VPN/PROXY CHANGE 5] ===
+        print(f"[EXTRACT] /seed HTTP {r_seed.status_code}: {(r_seed.text or '')[:180]}", flush=True)
         return jsonify(ok=False, error="Stream provider unavailable right now"), 502
 
     try:
@@ -1001,25 +1017,28 @@ def api_extract():
         city_headers = build_headers({"Origin": DEFAULT_ORIGIN, "Referer": DEFAULT_REFERER})
 
         try:
+            # === [SPEED FIX 5] wecollege.net uses Tailscale proxy; enc-dec.app goes DIRECT ===
             r_src = http_request(
                 "GET",
                 f"https://api.wecollege.net/{city}/sources?{qs}",
                 retries=0,
-                timeout=10,
+                timeout=8,
+                use_proxy=True,
                 headers=city_headers,
             )
             if r_src.status_code != 200 or not (r_src.text or "").strip():
-                print(f"[EXTRACT] /{city}/sources HTTP {r_src.status_code}", flush=True)
                 return None
 
             r_dec = http_request(
                 "POST",
                 "https://enc-dec.app/api/dec-videasy",
                 retries=1,
-                timeout=12,
+                timeout=8,
+                use_proxy=False,
                 headers=build_headers({"Content-Type": "application/json"}),
                 json={"text": r_src.text.strip(), "id": tmdb_id, "seed": seed},
             )
+            # === [END SPEED FIX 5] ===
             dec_json = r_dec.json()
             if not isinstance(dec_json, dict) or dec_json.get("status") != 200:
                 return None
@@ -1035,17 +1054,18 @@ def api_extract():
             for idx, src in enumerate(raw_sources):
                 src_url = src["url"]
                 quality = src.get("quality") or f"Source {idx + 1}"
-                ok_probe, chosen_headers, media_kind, playlist_info = probe_stream_headers(
+                ok_probe, chosen_headers, media_kind, playlist_info, used_proxy = probe_stream_headers(
                     src_url, DEFAULT_ORIGIN, DEFAULT_REFERER
                 )
                 if ok_probe:
-                    tok = encrypt_token({"u": src_url, "h": chosen_headers, "e": exp})
+                    tok = encrypt_token({"u": src_url, "h": chosen_headers, "p": used_proxy, "e": exp})
                     variants = (
                         parse_master_m3u8(
                             playlist_info["text"],
                             playlist_info["base_url"],
                             chosen_headers,
                             exp,
+                            use_proxy=used_proxy,
                         )
                         if media_kind == "hls" and playlist_info
                         else []
@@ -1065,7 +1085,9 @@ def api_extract():
             print(f"[EXTRACT] /{city} error: {repr(exc)}", flush=True)
             return None
 
-    pool = ThreadPoolExecutor(max_workers=min(6, len(cities)))
+    # === [SPEED FIX 6] Increase parallel workers from 6 to 8 for faster city discovery ===
+    pool = ThreadPoolExecutor(max_workers=min(8, len(cities)))
+    # === [END SPEED FIX 6] ===
     try:
         futures = [pool.submit(try_city, c) for c in cities]
         for fut in as_completed(futures):
@@ -1102,6 +1124,9 @@ def api_media():
 
     target_url = payload["u"]
     custom_headers = payload.get("h") or {}
+    # === [SPEED FIX 7] Stream video chunks DIRECT unless CDN required proxy during probe ===
+    use_proxy = bool(payload.get("p", False))
+    # === [END SPEED FIX 7] ===
     exp = payload["e"]
 
     req_headers = build_headers(custom_headers)
@@ -1115,6 +1140,7 @@ def api_media():
             retries=1,
             timeout=20,
             validate_public=True,
+            use_proxy=use_proxy,
             headers=req_headers,
             stream=True,
         )
@@ -1133,6 +1159,7 @@ def api_media():
                 retries=0,
                 timeout=20,
                 validate_public=True,
+                use_proxy=use_proxy,
                 headers=fallback_headers,
                 stream=True,
             )
@@ -1176,7 +1203,7 @@ def api_media():
 
         text = buf.decode("utf-8", errors="replace")
         if text.lstrip().startswith("#EXTM3U"):
-            rewritten = rewrite_m3u8(text, final_url, custom_headers, exp)
+            rewritten = rewrite_m3u8(text, final_url, custom_headers, exp, use_proxy=use_proxy)
             return Response(
                 rewritten,
                 status=200,
