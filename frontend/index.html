@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>Popcornz — Watch Movies &amp; TV</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/favicon-192x192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
+  <link rel="preconnect" href="https://image.tmdb.org">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header" id="site-header">
+    <div class="header-inner">
+      <a class="site-logo" href="/" data-nav="home">
+        <span class="logo-mark" aria-hidden="true">
+          <img src="/assets/popcorn-logo.png" alt="" width="34" height="34">
+        </span>
+        <span class="logo-text">Popcornz</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <button class="menu-button" type="button" popovertarget="site-menu" popovertargetaction="toggle"
+          aria-controls="site-menu">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round">
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
+          <span>Menu</span>
+        </button>
+
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><button type="button" class="nav-link" data-view="home" aria-current="page">Home</button></li>
+          <li><button type="button" class="nav-link" data-view="movie">Movies</button></li>
+          <li><button type="button" class="nav-link" data-view="tv">TV Shows</button></li>
+          <li><button type="button" class="nav-link" data-view="vivamax">Vivamax</button></li>
+          <li><button type="button" class="nav-link" data-view="watchlist">My List</button></li>
+        </ul>
+      </nav>
+
+      <div class="header-actions">
+        <search class="header-search">
+          <form id="search-form" class="search-form" novalidate>
+            <label for="search-input" class="visually-hidden">Search movies, shows, or TMDB ID</label>
+            <span class="search-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+            </span>
+            <input type="search" id="search-input" name="q" placeholder="Search movies, shows, or TMDB ID…"
+              autocomplete="off" spellcheck="false">
+            <button type="button" id="search-clear" class="search-clear" aria-label="Clear search" hidden>
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                stroke-width="2.2" stroke-linecap="round">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+            <button type="submit" class="search-submit">Find</button>
+          </form>
+        </search>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <!-- Home View -->
+    <div id="view-home" class="view-section">
+      <section class="hero-carousel" id="hero-carousel" aria-roledescription="carousel" aria-label="Featured releases">
+        <div class="carousel-controls">
+          <button type="button" class="carousel-nav-btn" data-direction="previous" aria-label="Previous slide">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
+              stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m15 18-6-6 6-6" />
+            </svg>
+          </button>
+          <button type="button" class="carousel-nav-btn" data-direction="next" aria-label="Next slide">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
+              stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="hero-track" id="hero-track" tabindex="0" role="group" aria-label="Featured slides">
+          <div class="hero-skeleton" aria-hidden="true">
+            <div class="skeleton-shimmer hero-skeleton-inner"></div>
+          </div>
+        </div>
+
+        <p class="visually-hidden" id="hero-live-status" role="status" aria-live="polite"></p>
+        <nav class="carousel-markers" id="hero-markers" aria-label="Choose a featured title"></nav>
+      </section>
+
+      <div class="shelves-container" id="home-shelves">
+        <section class="showcase-section" id="showcase-section" aria-label="Curated collections">
+          <div class="showcase-header">
+            <div id="showcase-tablist" class="showcase-tablist fade-scroller" focusgroup="tablist nomemory"
+              role="tablist" aria-label="Browse categories">
+              <button type="button" class="showcase-tab" id="tab-trending" role="tab" data-showcase="trending"
+                aria-selected="true" focusgroupstart>Trending Now</button>
+              <button type="button" class="showcase-tab" id="tab-popular" role="tab" data-showcase="popular"
+                aria-selected="false">Popular</button>
+              <button type="button" class="showcase-tab" id="tab-now-playing" role="tab" data-showcase="now_playing"
+                aria-selected="false">Now Playing</button>
+              <button type="button" class="showcase-tab" id="tab-top-rated" role="tab" data-showcase="top_rated"
+                aria-selected="false">Top Rated</button>
+              <button type="button" class="showcase-tab" id="tab-tv" role="tab" data-showcase="tv"
+                aria-selected="false">TV Series</button>
+              <button type="button" class="showcase-tab" id="tab-vivamax" role="tab" data-showcase="vivamax"
+                aria-selected="false">Vivamax</button>
+            </div>
+            <button type="button" class="text-btn showcase-jump-btn" id="showcase-jump-btn"
+              data-jump-view="movie">Explore all</button>
+          </div>
+
+          <div id="showcase-genres" class="showcase-genres fade-scroller" role="group"
+            aria-label="Filter showcase by genre"></div>
+
+          <div class="showcase-panel" id="showcase-panel" role="tabpanel" aria-labelledby="tab-trending" tabindex="0">
+            <button type="button" class="shelf-arrow showcase-arrow showcase-arrow-prev" data-shelf="track-showcase"
+              data-dir="-1" aria-label="Scroll showcase left">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor"
+                stroke-width="2.2" stroke-linecap="round">
+                <path d="m15 18-6-6 6-6" />
+              </svg>
+            </button>
+            <div class="shelf-track fade-scroller showcase-track" id="track-showcase" aria-label="Curated titles"></div>
+            <button type="button" class="shelf-arrow showcase-arrow showcase-arrow-next" data-shelf="track-showcase"
+              data-dir="1" aria-label="Scroll showcase right">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor"
+                stroke-width="2.2" stroke-linecap="round">
+                <path d="m9 18 6-6-6-6" />
+              </svg>
+            </button>
+          </div>
+        </section>
+
+        <section class="shelf-section" id="shelf-continue" hidden>
+          <div class="shelf-header">
+            <h2>Continue Watching</h2>
+            <div class="shelf-actions">
+              <button type="button" class="text-btn" id="clear-history-btn">Clear history</button>
+              <button type="button" class="shelf-arrow" data-shelf="track-continue" data-dir="-1"
+                aria-label="Scroll Continue Watching left">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                  stroke-width="2.2" stroke-linecap="round">
+                  <path d="m15 18-6-6 6-6" />
+                </svg>
+              </button>
+              <button type="button" class="shelf-arrow" data-shelf="track-continue" data-dir="1"
+                aria-label="Scroll Continue Watching right">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                  stroke-width="2.2" stroke-linecap="round">
+                  <path d="m9 18 6-6-6-6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="shelf-track fade-scroller" id="track-continue" tabindex="0" aria-label="Continue Watching titles">
+          </div>
+        </section>
+
+        <section class="shelf-section">
+          <div class="shelf-header">
+            <h2>Vivamax</h2>
+            <div class="shelf-actions">
+              <button type="button" class="text-btn" data-jump-view="vivamax">Browse Vivamax</button>
+              <button type="button" class="shelf-arrow" data-shelf="track-vivamax" data-dir="-1"
+                aria-label="Scroll Vivamax left">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                  stroke-width="2.2" stroke-linecap="round">
+                  <path d="m15 18-6-6 6-6" />
+                </svg>
+              </button>
+              <button type="button" class="shelf-arrow" data-shelf="track-vivamax" data-dir="1"
+                aria-label="Scroll Vivamax right">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                  stroke-width="2.2" stroke-linecap="round">
+                  <path d="m9 18 6-6-6-6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="shelf-track fade-scroller" id="track-vivamax" tabindex="0" aria-label="Vivamax titles"></div>
+        </section>
+
+        <section class="shelf-section">
+          <div class="shelf-header">
+            <h2>Popular TV Series</h2>
+            <div class="shelf-actions">
+              <button type="button" class="text-btn" data-jump-view="tv">Browse TV</button>
+              <button type="button" class="shelf-arrow" data-shelf="track-popular-tv" data-dir="-1"
+                aria-label="Scroll Popular TV left">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                  stroke-width="2.2" stroke-linecap="round">
+                  <path d="m15 18-6-6 6-6" />
+                </svg>
+              </button>
+              <button type="button" class="shelf-arrow" data-shelf="track-popular-tv" data-dir="1"
+                aria-label="Scroll Popular TV right">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                  stroke-width="2.2" stroke-linecap="round">
+                  <path d="m9 18 6-6-6-6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="shelf-track fade-scroller" id="track-popular-tv" tabindex="0" aria-label="Popular TV shows"></div>
+        </section>
+
+        <section class="shelf-section">
+          <div class="shelf-header">
+            <h2>Top Rated Cinema</h2>
+            <div class="shelf-actions">
+              <button type="button" class="text-btn" data-jump-view="movie">Browse movies</button>
+              <button type="button" class="shelf-arrow" data-shelf="track-top-rated" data-dir="-1"
+                aria-label="Scroll Top Rated left">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                  stroke-width="2.2" stroke-linecap="round">
+                  <path d="m15 18-6-6 6-6" />
+                </svg>
+              </button>
+              <button type="button" class="shelf-arrow" data-shelf="track-top-rated" data-dir="1"
+                aria-label="Scroll Top Rated right">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                  stroke-width="2.2" stroke-linecap="round">
+                  <path d="m9 18 6-6-6-6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="shelf-track fade-scroller" id="track-top-rated" tabindex="0" aria-label="Top Rated movies"></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Browse / Search / Watchlist Grid View -->
+    <section id="view-browse" class="view-section browse-section" hidden>
+      <div class="browse-header">
+        <div>
+          <h1 id="browse-title">Movies</h1>
+          <p id="browse-subtitle" class="browse-subtitle"></p>
+        </div>
+
+        <div class="browse-controls" id="browse-controls">
+          <div class="segmented-group" id="vivamax-type-bar" role="group" aria-label="Vivamax media type" hidden>
+            <button type="button" class="genre-chip" data-vivamax-type="movie" aria-pressed="true">Movies</button>
+            <button type="button" class="genre-chip" data-vivamax-type="tv" aria-pressed="false">TV Series</button>
+          </div>
+
+          <div class="control-group" id="sort-group">
+            <label for="sort-select" class="control-label">Sort by</label>
+            <select id="sort-select" class="brand-select" name="sort_by">
+              <option value="popularity.desc">Most Popular</option>
+              <option value="vote_average.desc">Highest Rated</option>
+              <option value="primary_release_date.desc">Newest Releases</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div id="direct-extract-banner" class="direct-banner" hidden>
+        <div class="direct-banner-copy">
+          <h2>Direct Title Detected</h2>
+          <p id="direct-banner-desc"></p>
+        </div>
+        <a id="direct-banner-link" class="btn-primary" href="/">Open Watch Page</a>
+      </div>
+
+      <div id="genre-bar" class="genre-bar" role="group" aria-label="Filter by genre"></div>
+
+      <div id="browse-grid" class="card-grid"></div>
+
+      <div id="browse-empty" class="empty-state" hidden>
+        <h2>Nothing found here</h2>
+        <p id="browse-empty-copy">Try another search term, switch genres, or enter a TMDB ID.</p>
+      </div>
+
+      <div class="browse-footer">
+        <button type="button" id="load-more-btn" class="btn-secondary" hidden>Load more titles</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>Developed by Pshyco</p>
+    <p class="footer-note">All rights reserved to their respective owners</p>
+  </footer>
+
+  <p id="page-live-status" class="visually-hidden" role="status" aria-live="polite"></p>
+
+  <script type="module" src="/assets/js/app.js"></script>
+</body>
+
+</html>

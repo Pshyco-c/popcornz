@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 342 513" fill="none">
+  <rect width="342" height="513" fill="#141722"/>
+  <rect x="1" y="1" width="340" height="511" stroke="#262b3d" stroke-width="2"/>
+  <rect x="121" y="196" width="100" height="76" rx="10" stroke="#47506d" stroke-width="4"/>
+  <path d="M159 220L189 234L159 248V220Z" fill="#47506d"/>
+  <text x="171" y="308" text-anchor="middle" fill="#7c87a3" font-family="system-ui, sans-serif" font-size="18" font-weight="600">No Artwork</text>
+</svg>
