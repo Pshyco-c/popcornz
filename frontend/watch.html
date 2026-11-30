@@ -103,6 +103,8 @@
         <!-- Inline Trailer Stage -->
         <div class="player-trailer-stage" id="player-trailer-stage" hidden>
           <iframe id="trailer-iframe" title="Movie or TV show trailer"
+            sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
+            referrerpolicy="strict-origin-when-cross-origin"
             allow="autoplay; encrypted-media; picture-in-picture; fullscreen" loading="lazy"></iframe>
           <button type="button" id="close-trailer-btn" class="btn-secondary btn-sm trailer-close-btn">Exit
             Trailer</button>

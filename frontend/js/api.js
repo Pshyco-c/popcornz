@@ -1,5 +1,5 @@
 /**
- * API client and input target parser for VidiStream backend.
+ * API client and input target parser for Popcorn backend.
  */
 
 export function parseTargetInput(raw) {
@@ -18,12 +18,11 @@ export function parseTargetInput(raw) {
   try {
     const withScheme = value.includes("://") ? value : `https://${value}`;
     const url = new URL(withScheme);
-    const looksLikeDomain =
-      url.hostname.includes("vidy.st") ||
+    const looksLikeTarget =
       url.hostname.includes("themoviedb.org") ||
       /^(movie|tv)\/\d+/i.test(value);
 
-    if (!looksLikeDomain) return null;
+    if (!looksLikeTarget) return null;
 
     const parts = url.pathname.split("/").filter(Boolean);
     for (let i = 0; i < parts.length; i += 1) {
@@ -116,12 +115,16 @@ export async function extractStreams({
   city = "auto",
   signal,
 }) {
-  const targetUrl =
-    mediaType === "tv"
-      ? `https://www.vidy.st/tv/${id}/${season}/${episode}`
-      : `https://www.vidy.st/movie/${id}`;
-
-  const params = new URLSearchParams({ url: targetUrl, city });
+  const safeType = mediaType === "tv" ? "tv" : "movie";
+  const params = new URLSearchParams({
+    type: safeType,
+    id: String(id),
+    city,
+  });
+  if (safeType === "tv") {
+    params.set("season", String(season));
+    params.set("episode", String(episode));
+  }
   const resp = await fetch(`/api/extract?${params.toString()}`, { signal });
   const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
   if (!resp.ok || !data.ok) {

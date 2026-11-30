@@ -7,9 +7,9 @@ import { isInWatchlist } from "./storage.js";
 
 const FALLBACK_POSTER = "/assets/poster-fallback.svg";
 
-// Conditional Popover polyfill for legacy browsers (navbar / viewport-aware-dropdowns guidance)
+// Conditional Popover polyfill for legacy browsers (vendored locally for strict CSP)
 if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
-  import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
+  import("/assets/vendor/popover.min.js").catch(() => {});
 }
 
 export function createEl(tag, className = "", text = "") {
@@ -212,7 +212,16 @@ export function renderHeroSlides(trackEl, markersEl, items) {
     const actions = createEl("div", "hero-actions");
     const watchLink = createEl("a", "btn-primary btn-lg");
     watchLink.href = buildWatchUrl(item, { autoplay: true });
-    watchLink.innerHTML = `<svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v14l11-7-11-7Z"/></svg><span>Watch Now</span>`;
+    const playSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    playSvg.setAttribute("aria-hidden", "true");
+    playSvg.setAttribute("viewBox", "0 0 24 24");
+    playSvg.setAttribute("width", "18");
+    playSvg.setAttribute("height", "18");
+    playSvg.setAttribute("fill", "currentColor");
+    const playPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    playPath.setAttribute("d", "M8 5.14v14l11-7-11-7Z");
+    playSvg.appendChild(playPath);
+    watchLink.append(playSvg, createEl("span", "", "Watch Now"));
 
     const infoLink = createEl("a", "btn-secondary btn-lg", "More Info");
     infoLink.href = buildWatchUrl(item);

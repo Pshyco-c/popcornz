@@ -5,11 +5,37 @@
 const WATCHLIST_KEY = "vidistream:watchlist:v1";
 const HISTORY_KEY = "vidistream:history:v1";
 
+function safeMediaUrl(raw) {
+  if (typeof raw !== "string") return "";
+  const val = raw.trim();
+  if (val.startsWith("https://image.tmdb.org/") || val.startsWith("/assets/")) return val;
+  return "";
+}
+
+function sanitizeStoredItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const mediaType = raw.mediaType === "tv" ? "tv" : (raw.mediaType === "movie" ? "movie" : "");
+  const id = Number(raw.id);
+  if (!mediaType || !Number.isInteger(id) || id <= 0) return null;
+  return {
+    ...raw,
+    id,
+    mediaType,
+    title: typeof raw.title === "string" ? raw.title : "Untitled",
+    year: typeof raw.year === "string" ? raw.year : "",
+    rating: Number.isFinite(Number(raw.rating)) ? Number(raw.rating) : 0,
+    posterPath: typeof raw.posterPath === "string" ? raw.posterPath : "",
+    posterUrl: safeMediaUrl(raw.posterUrl),
+    posterUrlSmall: safeMediaUrl(raw.posterUrlSmall) || safeMediaUrl(raw.posterUrl),
+    backdropUrl: safeMediaUrl(raw.backdropUrl),
+  };
+}
+
 function readList(key) {
   try {
     const raw = localStorage.getItem(key);
     const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.map(sanitizeStoredItem).filter(Boolean) : [];
   } catch {
     return [];
   }

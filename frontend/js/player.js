@@ -6,7 +6,7 @@ import { extractStreams } from "./api.js";
 import { recordPlayback } from "./storage.js";
 import { createEl } from "./ui.js";
 
-const HLS_CDN = "https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js";
+const HLS_CDN = "/assets/vendor/hls.min.js";
 let hlsLoadPromise = null;
 
 function loadHlsJs() {

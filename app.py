@@ -1,15 +1,19 @@
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote, urljoin, urlparse
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 try:
     from curl_cffi import requests as http_client
@@ -41,12 +45,15 @@ def load_env_file(path: str) -> None:
 
 load_env_file(os.path.join(BASE_DIR, ".env"))
 
+if os.environ.get("TRUST_PROXY", "0") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
+
 _raw_secret = os.environ.get("PROXY_SECRET", "").strip()
-SECRET_KEY = (
-    hashlib.sha256(_raw_secret.encode("utf-8")).digest()
-    if _raw_secret
-    else os.urandom(32)
-)
+if len(_raw_secret) < 32:
+    raise RuntimeError(
+        "PROXY_SECRET must be set to at least 32 characters in .env or environment variables."
+    )
+SECRET_KEY = hashlib.sha256(_raw_secret.encode("utf-8")).digest()
 AES = AESGCM(SECRET_KEY)
 
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
@@ -67,16 +74,131 @@ DEFAULT_CITIES = [
 DEFAULT_ORIGIN = "https://www.vidy.st"
 DEFAULT_REFERER = "https://www.vidy.st/"
 
-TMDB_CACHE = {}
-TMDB_API_CACHE = {}
+TMDB_API_CACHE = OrderedDict()
 TMDB_CACHE_LOCK = threading.Lock()
+DNS_SAFETY_CACHE = OrderedDict()
+DNS_CACHE_LOCK = threading.Lock()
+RATE_LIMIT_BUCKETS = OrderedDict()
+RATE_LIMIT_LOCK = threading.Lock()
+_THREAD_LOCAL = threading.local()
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
 COMPANY_CATEGORIES = {
     "vivamax": "149142|173083",
 }
 
+SAFE_MEDIA_PREFIXES = ("video/", "audio/")
+SAFE_MEDIA_EXACT = {
+    "application/octet-stream",
+    "application/mp4",
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "text/vtt",
+}
 
-# ---------- Safe HTTP Helper ----------
+
+# ---------- Safe HTTP, SSRF & Rate-Limit Helpers ----------
+def _is_public_ip(ip_obj) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        ip_obj = ip_obj.ipv4_mapped
+    return bool(
+        ip_obj.is_global
+        and not ip_obj.is_multicast
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
+
+
+def is_safe_public_url(url: str) -> bool:
+    """Validate HTTP(S) URL and ensure its resolved host IPs are globally routable public addresses."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or any(c.isspace() for c in host):
+        return False
+
+    now = time.time()
+    with DNS_CACHE_LOCK:
+        cached = DNS_SAFETY_CACHE.get(host)
+        if cached and cached[0] > now:
+            DNS_SAFETY_CACHE.move_to_end(host)
+            return cached[1]
+
+    safe = False
+    try:
+        try:
+            safe = _is_public_ip(ipaddress.ip_address(host))
+        except ValueError:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            ips = {info[4][0].split("%", 1)[0] for info in infos if info[4]}
+            safe = bool(ips) and all(_is_public_ip(ipaddress.ip_address(addr)) for addr in ips)
+    except Exception:
+        safe = False
+
+    with DNS_CACHE_LOCK:
+        if len(DNS_SAFETY_CACHE) >= 500:
+            DNS_SAFETY_CACHE.popitem(last=False)
+        DNS_SAFETY_CACHE[host] = (now + (60 if safe else 10), safe)
+    return safe
+
+
+def safe_media_content_type(raw_ct: str | None) -> str:
+    """Allow safe media/segment MIME types while blocking active script/document types like HTML or SVG."""
+    base = (raw_ct or "").split(";", 1)[0].strip().lower()
+    if base.startswith(SAFE_MEDIA_PREFIXES) or base in SAFE_MEDIA_EXACT:
+        return base
+    return "application/octet-stream"
+
+
+def check_rate_limit(scope: str, limit: int, window_sec: int):
+    """Enforce a bounded per-IP sliding window limit and return a 429 response if exceeded."""
+    client_ip = (request.remote_addr or "unknown").split(",", 1)[0].strip()
+    key = (scope, client_ip)
+    now = time.time()
+    cutoff = now - window_sec
+
+    with RATE_LIMIT_LOCK:
+        hits = RATE_LIMIT_BUCKETS.get(key)
+        if hits is None:
+            if len(RATE_LIMIT_BUCKETS) >= 4000:
+                RATE_LIMIT_BUCKETS.popitem(last=False)
+            hits = deque()
+            RATE_LIMIT_BUCKETS[key] = hits
+        else:
+            RATE_LIMIT_BUCKETS.move_to_end(key)
+
+        while hits and hits[0] <= cutoff:
+            hits.popleft()
+
+        if len(hits) >= limit:
+            retry_after = max(1, int(hits[0] + window_sec - now) + 1)
+            return (
+                jsonify(ok=False, error="Too many requests. Please slow down."),
+                429,
+                {"Retry-After": str(retry_after)},
+            )
+        hits.append(now)
+    return None
+
+
+def _get_session():
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = http_client.Session()
+        _THREAD_LOCAL.session = sess
+    return sess
+
+
 def build_headers(extra: dict | None = None) -> dict:
     hdr = dict(extra or {})
     if not USING_CURL_CFFI:
@@ -84,16 +206,44 @@ def build_headers(extra: dict | None = None) -> dict:
     return hdr
 
 
-def http_request(method: str, url: str, retries: int = 1, timeout: int = 12, **kwargs):
+def http_request(
+    method: str,
+    url: str,
+    retries: int = 1,
+    timeout: int = 12,
+    validate_public: bool = False,
+    **kwargs,
+):
     if USING_CURL_CFFI:
         kwargs.setdefault("impersonate", "chrome")
 
+    sess = _get_session()
     last_err = None
     for attempt in range(retries + 1):
         try:
-            return http_client.request(method, url, timeout=timeout, **kwargs)
+            current_url = url
+            if not validate_public:
+                return sess.request(method, current_url, timeout=timeout, **kwargs)
+
+            req_kwargs = dict(kwargs)
+            req_kwargs["allow_redirects"] = False
+            for _ in range(5):
+                if not is_safe_public_url(current_url):
+                    raise ValueError("Blocked non-public destination URL")
+                resp = sess.request(method, current_url, timeout=timeout, **req_kwargs)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location")
+                    resp.close()
+                    if not loc:
+                        raise ValueError("Empty redirect target")
+                    current_url = urljoin(current_url, loc)
+                    continue
+                return resp
+            raise ValueError("Too many redirects")
         except Exception as exc:
             last_err = exc
+            if isinstance(exc, ValueError):
+                raise
             if attempt < retries:
                 time.sleep(0.5)
     raise last_err
@@ -159,19 +309,11 @@ def parse_input_url(raw: str) -> dict:
 
 # ---------- TMDB Metadata Fetcher ----------
 def fetch_tmdb_meta(media_type: str, tmdb_id: str) -> dict:
-    cache_key = f"{media_type}:{tmdb_id}"
-    if cache_key in TMDB_CACHE:
-        return TMDB_CACHE[cache_key]
-
-    url = (
-        f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}"
-        f"?api_key={TMDB_API_KEY}&append_to_response=external_ids"
+    data = tmdb_get(
+        f"/{media_type}/{tmdb_id}",
+        {"append_to_response": "external_ids"},
+        ttl=1800,
     )
-    resp = http_request("GET", url, retries=1, timeout=10, headers=build_headers())
-    if resp.status_code != 200:
-        raise RuntimeError(f"TMDB lookup failed (HTTP {resp.status_code})")
-
-    data = resp.json()
     title = data.get("title") or data.get("name") or ""
     date_str = data.get("release_date") or data.get("first_air_date") or ""
     year = date_str[:4] if len(date_str) >= 4 else ""
@@ -185,9 +327,7 @@ def fetch_tmdb_meta(media_type: str, tmdb_id: str) -> dict:
     if not title:
         raise RuntimeError("TMDB response had no title")
 
-    meta = {"title": title, "year": year, "imdb_id": imdb_id, "poster": poster}
-    TMDB_CACHE[cache_key] = meta
-    return meta
+    return {"title": title, "year": year, "imdb_id": imdb_id, "poster": poster}
 
 
 # ---------- TMDB Catalog & Browse Helpers ----------
@@ -196,7 +336,7 @@ def tmdb_image(path: str | None, size: str) -> str:
 
 
 def tmdb_get(endpoint: str, params: dict | None = None, ttl: int = 900) -> dict:
-    """Fetch JSON from TMDB v3 API with short-lived in-memory caching."""
+    """Fetch JSON from TMDB v3 API with bounded LRU in-memory caching."""
     query = dict(params or {})
     cache_key = (endpoint, tuple(sorted((k, str(v)) for k, v in query.items())))
     now = time.time()
@@ -204,6 +344,7 @@ def tmdb_get(endpoint: str, params: dict | None = None, ttl: int = 900) -> dict:
     with TMDB_CACHE_LOCK:
         cached = TMDB_API_CACHE.get(cache_key)
         if cached and cached[0] > now:
+            TMDB_API_CACHE.move_to_end(cache_key)
             return cached[1]
 
     query["api_key"] = TMDB_API_KEY
@@ -215,8 +356,8 @@ def tmdb_get(endpoint: str, params: dict | None = None, ttl: int = 900) -> dict:
 
     data = resp.json()
     with TMDB_CACHE_LOCK:
-        if len(TMDB_API_CACHE) > 400:
-            TMDB_API_CACHE.clear()
+        if len(TMDB_API_CACHE) >= 400:
+            TMDB_API_CACHE.popitem(last=False)
         TMDB_API_CACHE[cache_key] = (now + ttl, data)
     return data
 
@@ -272,7 +413,10 @@ def first_child_playlist(master_text: str, base_url: str) -> str | None:
             expect_uri = True
             continue
         if expect_uri and not s.startswith("#"):
-            return urljoin(base_url, s)
+            cand = urljoin(base_url, s)
+            if urlparse(cand).scheme in ("http", "https"):
+                return cand
+            expect_uri = False
     return None
 
 
@@ -284,6 +428,7 @@ def verify_child_playlist(child_url: str, hdr: dict) -> bool:
                 child_url,
                 retries=0,
                 timeout=7,
+                validate_public=True,
                 headers=build_headers(test_hdr),
                 stream=True,
             )
@@ -319,6 +464,7 @@ def probe_stream_headers(stream_url: str, preferred_origin: str, preferred_refer
                 stream_url,
                 retries=0,
                 timeout=8,
+                validate_public=True,
                 headers=build_headers(hdr),
                 stream=True,
             )
@@ -379,7 +525,7 @@ def parse_master_m3u8(text: str, master_url: str, headers: dict, exp: int) -> li
 
         if next_line:
             full_url = urljoin(master_url, next_line)
-            if full_url not in seen:
+            if urlparse(full_url).scheme in ("http", "https") and full_url not in seen:
                 seen.add(full_url)
                 label = f"{height}p" if height else (f"{round(bandwidth / 1000)} kbps" if bandwidth else "Stream")
                 tok = encrypt_token({"u": full_url, "h": headers, "e": exp})
@@ -403,6 +549,8 @@ def rewrite_m3u8(text: str, base_url: str, headers: dict, exp: int) -> str:
 
     def repl_uri(match):
         abs_url = urljoin(base_url, match.group(1))
+        if urlparse(abs_url).scheme not in ("http", "https"):
+            return match.group(0)
         tok = encrypt_token({"u": abs_url, "h": headers, "e": exp})
         return f'URI="/api/media?t={tok}"'
 
@@ -415,6 +563,8 @@ def rewrite_m3u8(text: str, base_url: str, headers: dict, exp: int) -> str:
             out.append(uri_re.sub(repl_uri, line) if "uri=" in s.lower() else line)
             continue
         abs_url = urljoin(base_url, s)
+        if urlparse(abs_url).scheme not in ("http", "https"):
+            continue
         tok = encrypt_token({"u": abs_url, "h": headers, "e": exp})
         out.append(f"/api/media?t={tok}")
 
@@ -422,11 +572,48 @@ def rewrite_m3u8(text: str, base_url: str, headers: dict, exp: int) -> str:
 
 
 # ---------- Routes ----------
+PAGE_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' https://image.tmdb.org data:; "
+    "media-src 'self' blob:; "
+    "worker-src 'self' blob:; "
+    "child-src 'self' blob:; "
+    "connect-src 'self'; "
+    "frame-src https://www.youtube-nocookie.com; "
+    "frame-ancestors 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+
+@app.before_request
+def enforce_rate_limits():
+    path = request.path
+    if path == "/api/extract":
+        return check_rate_limit("extract", 30, 60)
+    if path == "/api/media":
+        return check_rate_limit("media", 450, 60)
+    if path.startswith("/api/tmdb/"):
+        return check_rate_limit("tmdb", 180, 60)
+    return None
+
+
 @app.after_request
 def add_security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.path == "/api/media":
+        response.headers.setdefault("Content-Security-Policy", "sandbox")
+    elif response.mimetype == "text/html":
+        response.headers.setdefault("Content-Security-Policy", PAGE_CSP)
+    if request.is_secure:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
@@ -702,16 +889,25 @@ def api_tmdb_season(tmdb_id, season_num):
 
 @app.route("/api/extract")
 def api_extract():
-    raw_url = request.args.get("url", "")
+    raw_url = request.args.get("url", "").strip()
+    req_type = (request.args.get("type") or "").strip().lower()
+    req_id = (request.args.get("id") or "").strip()
     req_city = (request.args.get("city") or "auto").strip().lower()
     if req_city != "auto" and req_city not in DEFAULT_CITIES:
         return jsonify(ok=False, error="Invalid server selection"), 400
 
-    # 1. Parse URL
-    try:
-        parsed = parse_input_url(raw_url)
-    except ValueError as exc:
-        return jsonify(ok=False, error=str(exc)), 400
+    # 1. Parse clean TMDB params or URL fallback
+    if req_type in ("movie", "tv") and req_id.isdigit() and int(req_id) > 0:
+        season_raw = (request.args.get("season") or "1").strip()
+        episode_raw = (request.args.get("episode") or "1").strip()
+        season = season_raw if (season_raw.isdigit() and 1 <= int(season_raw) <= 1000) else "1"
+        episode = episode_raw if (episode_raw.isdigit() and 1 <= int(episode_raw) <= 1000) else "1"
+        parsed = {"type": req_type, "id": req_id, "season": season, "episode": episode}
+    else:
+        try:
+            parsed = parse_input_url(raw_url)
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
 
     tmdb_id = parsed["id"]
     media_type = parsed["type"]
@@ -791,7 +987,7 @@ def api_extract():
 
             raw_sources = [
                 s for s in ((dec_json.get("result") or {}).get("sources") or [])
-                if isinstance(s, dict) and isinstance(s.get("url"), str) and s["url"].startswith("http")
+                if isinstance(s, dict) and isinstance(s.get("url"), str) and is_safe_public_url(s["url"])
             ]
             if not raw_sources:
                 return None
@@ -878,6 +1074,7 @@ def api_media():
             target_url,
             retries=1,
             timeout=20,
+            validate_public=True,
             headers=req_headers,
             stream=True,
         )
@@ -895,6 +1092,7 @@ def api_media():
                 target_url,
                 retries=0,
                 timeout=20,
+                validate_public=True,
                 headers=fallback_headers,
                 stream=True,
             )
@@ -923,13 +1121,18 @@ def api_media():
     if likely_playlist or first_chunk.lstrip().startswith(b"#EXTM3U"):
         buf = bytearray(first_chunk)
         max_playlist_bytes = 5 * 1024 * 1024
+        too_large = False
         try:
             for chunk in iterator:
                 buf.extend(chunk)
                 if len(buf) > max_playlist_bytes:
+                    too_large = True
                     break
         finally:
             upstream.close()
+
+        if too_large:
+            return Response("Playlist exceeds size limit", status=502)
 
         text = buf.decode("utf-8", errors="replace")
         if text.lstrip().startswith("#EXTM3U"):
@@ -940,7 +1143,7 @@ def api_media():
                 mimetype="application/vnd.apple.mpegurl",
                 headers={"Cache-Control": "no-store"},
             )
-        return Response(bytes(buf), status=200, content_type=ct or "application/octet-stream")
+        return Response(bytes(buf), status=200, content_type=safe_media_content_type(ct))
 
     out_headers = {"Cache-Control": "private, max-age=3600"}
     for h in ("Content-Length", "Content-Range", "Accept-Ranges"):
@@ -960,14 +1163,14 @@ def api_media():
     return Response(
         stream_with_context(generate()),
         status=upstream.status_code,
-        content_type=upstream.headers.get("Content-Type") or "video/mp2t",
+        content_type=safe_media_content_type(upstream.headers.get("Content-Type") or "video/mp2t"),
         headers=out_headers,
     )
 
 
 if __name__ == "__main__":
     host = os.environ.get("FLASK_HOST", "127.0.0.1")
-    port = int(os.environ.get("FLASK_PORT", "5000"))
+    port = int(os.environ.get("PORT") or os.environ.get("FLASK_PORT") or "5000")
     debug = os.environ.get("FLASK_DEBUG", "0") == "1"
     print(f"Starting Popcorn server on http://{host}:{port}")
     app.run(host=host, port=port, debug=debug, threaded=True)
